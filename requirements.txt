@@ -1,0 +1,8 @@
+streamlit
+pdfplumber
+pandas
+tabulate
+lxml
+openpyxl
+requests
+beautifulsoup4
