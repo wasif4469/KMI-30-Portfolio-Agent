@@ -6,6 +6,7 @@ import os
 import re
 import io
 import requests
+import certifi
 from bs4 import BeautifulSoup
 from tabulate import tabulate
 
@@ -116,51 +117,87 @@ def extract_from_html(file_content):
         return None
 
 def fetch_live_psx_data():
+    """Fetch live KMI‑30 data from the PSX website using urllib.
+
+    This version mimics a real browser via a custom User‑Agent header and
+    implements a simple retry loop (up to 5 attempts). It returns a pandas
+    ``DataFrame`` with columns ``Symbol``, ``Price`` and ``Market Cap (M)`` or
+    ``None`` on failure.
+    """
+    import urllib.request
+    import urllib.error
+    import time
+
     url = "https://dps.psx.com.pk/indices/KMI30"
-    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'}
-    try:
-        response = requests.get(url, headers=headers, timeout=15)
-        soup = BeautifulSoup(response.text, 'html.parser')
-        table = soup.find('table', {'class': 'tbl'})
-        if not table: return None
-        
-        # Get headers to identify columns properly
-        header_row = table.find('thead').find_all('th')
-        header_names = [h.text.strip().lower() for h in header_row]
-        
-        # Find indices
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/91.0.4472.124 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.5",
+        "Connection": "keep-alive",
+    }
+
+    for attempt in range(1, 6):
         try:
-            sym_idx = header_names.index('symbol')
-            # Look for Current or Price
-            price_idx = next(i for i, name in enumerate(header_names) if 'current' in name or 'price' in name)
-            # Find Market Cap Value (prioritize the one that contains 'market cap' and comes AFTER freefloat or points)
-            cap_idx = -1
-            for i, name in enumerate(header_names):
-                if 'market cap' in name or ('cap (' in name and i > 5):
-                    cap_idx = i
-            if cap_idx == -1:
-                cap_idx = header_names.index('market cap (m)') if 'market cap (m)' in header_names else -1
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+            soup = BeautifulSoup(html, "html.parser")
+            table = soup.find("table", {"class": "tbl"})
+            if not table:
+                st.error("Could not locate the data table on the page.")
+                return None
+
+            # Parse headers to locate column indices
+            header_row = table.find("thead").find_all("th")
+            header_names = [h.text.strip().lower() for h in header_row]
+            try:
+                sym_idx = header_names.index("symbol")
+                price_idx = next(
+                    i for i, name in enumerate(header_names) if "current" in name or "price" in name
+                )
+                cap_idx = -1
+                for i, name in enumerate(header_names):
+                    if "market cap" in name or ("cap (" in name and i > 5):
+                        cap_idx = i
+                if cap_idx == -1:
+                    cap_idx = (
+                        header_names.index("market cap (m)")
+                        if "market cap (m)" in header_names
+                        else -1
+                    )
+            except Exception:
+                # Fallback positions (the PSX layout may change)
+                sym_idx, price_idx, cap_idx = 0, 3, 10
+
+            rows = table.find("tbody").find_all("tr")
+            data = []
+            for row in rows:
+                cols = row.find_all("td")
+                if len(cols) <= max(sym_idx, price_idx, cap_idx):
+                    continue
+                symbol = cols[sym_idx].text.strip()
+                price = cols[price_idx].get("data-order") or cols[price_idx].text.strip()
+                m_cap = cols[cap_idx].get("data-order") or cols[cap_idx].text.strip()
+                data.append({"Symbol": symbol, "Price": price, "Market Cap (M)": m_cap})
+            return pd.DataFrame(data)
+        except (urllib.error.URLError, urllib.error.HTTPError, ConnectionResetError) as e:
+            st.error(f"Attempt {attempt} of 5 failed: {e}")
+            if attempt < 5:
+                time.sleep(2 * attempt)
+            else:
+                st.error(
+                    "Failed to fetch live PSX data after multiple attempts. "
+                    "Please check your internet connection or try again later."
+                )
+                return None
         except Exception as e:
-            # Fallback to known positions: Symbol=0, Price=3, MarketCap=10
-            sym_idx, price_idx, cap_idx = 0, 3, 10
-            
-        rows = table.find('tbody').find_all('tr')
-        data = []
-        for row in rows:
-            cols = row.find_all('td')
-            if len(cols) <= max(sym_idx, price_idx, cap_idx): continue
-            
-            symbol = cols[sym_idx].text.strip()
-            # Try to get value from data-order attribute first (it's cleaner and handles commas/decimals)
-            price = cols[price_idx].get('data-order') or cols[price_idx].text.strip()
-            # For Market Cap, specifically use the data-order which contains the raw PKR value
-            m_cap = cols[cap_idx].get('data-order') or cols[cap_idx].text.strip()
-            
-            data.append({"Symbol": symbol, "Price": price, "Market Cap (M)": m_cap})
-        return pd.DataFrame(data)
-    except Exception as e:
-        st.error(f"Error fetching live data: {e}")
-        return None
+            st.error(f"Unexpected error while fetching live data: {e}")
+            return None
+    return None
 
 # --- UI APP ---
 
@@ -186,7 +223,11 @@ def main():
     else:
         if st.button("Fetch Latest Data from PSX Portal"):
             with st.spinner("Scraping live data from PSX..."):
-                df = fetch_live_psx_data()
+                try:
+                    df = fetch_live_psx_data()
+                except Exception as e:
+                    st.error(f"Failed to fetch data: {e}")
+                    df = None
 
     if df is not None and not df.empty:
         symbol_col = find_column(df, ['symbol', 'ticker', 'company', 'name'])
@@ -238,7 +279,7 @@ def main():
         # Keep buying 1 share at a time for companies in priority order as long as cash allows
         # Limit to a few passes to ensure we don't skew the index weight too much
         for _ in range(5): # Up to 5 rounds of adjustments
-            if remaining < min([d['Price (PKR)'] for d in target_data if d['Price (PKR)'] > 0]):
+            if remaining < min((d['Price (PKR)'] for d in target_data if d['Price (PKR)'] > 0), default=float('inf')):
                 break
                 
             for item in target_data:
