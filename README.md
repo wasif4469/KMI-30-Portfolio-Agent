@@ -45,6 +45,18 @@ This project is structured for immediate deployment on **Streamlit Cloud**:
 - **PDF Extraction**: [pdfplumber](https://github.com/jsvine/pdfplumber)
 - **Data Processing**: [Pandas](https://pandas.pydata.org/)
 
+## Run project
+# Create a venv named .venv (or any name you like)
+python -m venv .venv
+# Activate it
+.\.venv\Scripts\Activate.ps1   # PowerShell
+# or
+.\.venv\Scripts\activate.bat   # Command Prompt
+# Then install requirements inside the venv
+pip install -r requirements.txt
+# Finally run the app
+streamlit run app.py
+
 ## License
 
 MIT License
