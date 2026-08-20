@@ -62,51 +62,195 @@ def find_column(df, keywords):
             return col
     return None
 
+def _find_col(header_names, *keywords, default=None):
+    """Return the index of the first header containing any keyword."""
+    for i, name in enumerate(header_names):
+        if any(k in name for k in keywords):
+            return i
+    return default
+
+def _cell_value(cell):
+    """Prefer the machine-readable data-order attribute, else visible text."""
+    if cell is None:
+        return ""
+    return (cell.get("data-order") or cell.get_text(strip=True) or "").strip()
+
+def parse_psx_table(table):
+    """Parse a PSX ``table.tbl`` element into a Symbol/Price/Market Cap DataFrame.
+
+    Columns are located by header name (robust to layout changes) and values
+    are read from the machine-readable ``data-order`` attribute when present.
+    This is the single source of truth for PSX table parsing, shared by the
+    live-fetch flow and the HTML-upload flow so both behave identically.
+    """
+    header_names = [th.get_text(strip=True).lower() for th in table.find("thead").find_all("th")]
+
+    sym_idx = _find_col(header_names, "symbol", default=0)
+    price_idx = _find_col(header_names, "current", "price", default=None)
+    if price_idx is None:
+        price_idx = _find_col(header_names, "ldcp", default=3)
+    cap_idx = _find_col(header_names, "market cap", default=10)
+
+    rows = table.find("tbody").find_all("tr")
+    data = []
+    for row in rows:
+        cols = row.find_all("td")
+        if len(cols) <= max(sym_idx, price_idx, cap_idx):
+            continue
+        symbol = _cell_value(cols[sym_idx])
+        price = _cell_value(cols[price_idx])
+        m_cap = _cell_value(cols[cap_idx])
+        if not symbol:
+            continue
+        data.append({"Symbol": symbol, "Price": price, "Market Cap (M)": m_cap})
+    return pd.DataFrame(data)
+
+def _rows_from_pdf_table(table):
+    """Map a pdfplumber-extracted table to Symbol/Price/Market Cap rows.
+
+    Uses the same header-name-driven column mapping as the live PSX flow.
+    Returns [] when the table has no recognisable PSX header.
+    """
+    rows = [[(c or "").strip() for c in r] for r in (table or []) if r]
+    if not rows:
+        return []
+
+    hdr_i = None
+    for i, r in enumerate(rows[:6]):
+        if "symbol" in " ".join(r).lower():
+            hdr_i = i
+            break
+    if hdr_i is None:
+        return []
+
+    header_names = [c.lower() for c in rows[hdr_i]]
+    sym_idx = _find_col(header_names, "symbol", default=None)
+    price_idx = _find_col(header_names, "current", "price", default=None)
+    if price_idx is None:
+        price_idx = _find_col(header_names, "ldcp", default=None)
+    cap_idx = _find_col(header_names, "market cap", default=None)
+    if sym_idx is None or price_idx is None or cap_idx is None:
+        return []
+
+    out = []
+    for r in rows[hdr_i + 1:]:
+        if len(r) <= max(sym_idx, price_idx, cap_idx):
+            continue
+        symbol = r[sym_idx].strip()
+        if not symbol or not re.match(r'^[A-Z0-9.\-]+$', symbol.upper()):
+            continue
+        out.append({
+            "Symbol": symbol.upper(),
+            "Price": r[price_idx].strip(),
+            "Market Cap (M)": r[cap_idx].strip(),
+        })
+    return out
+
+_NUM_TOKEN_RE = re.compile(r'^-?[\d,]+(?:\.\d+)?%?$')
+_TICKER_RE = re.compile(r'^[A-Z][A-Z0-9.\-]{2,15}$')
+# Ex-dividend/bonus markers and header fragments that look like tickers.
+_NON_TICKERS = {"XD", "XB", "XR", "BC", "IDX", "KMI", "SYMBOL", "NAME", "LDCP",
+                "CURRENT", "CHANGE", "VOLUME", "MARKET", "CAP", "POINT", "WTG",
+                "FREEFLOAT", "TOTAL"}
+
+def _rows_from_text_lines(lines):
+    """Parse PSX rows from the text of a browser 'print to PDF' export.
+
+    In that export the header wraps across several lines and long company
+    names wrap too, sometimes pushing the ticker onto its own line. So rather
+    than relying on column geometry, each data row is recognised by its
+    trailing run of 9 numeric fields:
+
+        LDCP CURRENT CHANGE CHANGE(%) IDX_WTG(%) IDX_POINT VOLUME FREEFLOAT MARKET_CAP
+
+    CURRENT (the price) is the 2nd of those and MARKET CAP the last, counted
+    from the end so extra numbers inside a company name cannot shift them.
+    """
+    out = []
+    pending_symbol = None
+    for raw in lines:
+        line = (raw or "").strip()
+        if not line:
+            continue
+        toks = line.split()
+        nums = [t for t in toks if _NUM_TOKEN_RE.match(t)]
+
+        if len(nums) >= 9:
+            # Match on the raw token: real tickers are already upper-case in the
+            # PDF, while wrapped company names are Title Case ("Engro ...").
+            first = toks[0].strip(",")
+            if _TICKER_RE.match(first) and first not in _NON_TICKERS:
+                symbol = first
+            else:
+                symbol = pending_symbol
+            if not symbol:
+                continue
+            tail = nums[-9:]
+            out.append({
+                "Symbol": symbol,
+                "Price": tail[1],           # CURRENT
+                "Market Cap (M)": tail[8],  # MARKET CAP (M)
+            })
+            pending_symbol = None
+        elif len(toks) == 1:
+            candidate = toks[0].strip(",")
+            if _TICKER_RE.match(candidate) and candidate not in _NON_TICKERS:
+                pending_symbol = candidate
+    return out
+
 def extract_from_pdf(file_bytes):
+    """Extract Symbol/Price/Market Cap rows from a PSX PDF snapshot.
+
+    Strategy 1: pdfplumber table extraction with header-name column mapping —
+    the same logic as the live PSX flow. Works for PDFs with real ruled tables.
+    Strategy 2: text parsing keyed on each row's trailing 9 numeric fields,
+    which handles browser 'print to PDF' exports where the header and the
+    company names wrap across multiple lines.
+    """
     all_data = []
     try:
         with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+            # --- Strategy 1: real table extraction, mapped by header name ---
             for page in pdf.pages:
-                words = page.extract_words()
-                if not words: continue
-                lines = []
-                current_line = [words[0]]
-                for next_word in words[1:]:
-                    if abs(next_word['top'] - current_line[0]['top']) < 3: current_line.append(next_word)
-                    else:
-                        lines.append(current_line)
-                        current_line = [next_word]
-                lines.append(current_line)
-                
-                for line_words in lines:
-                    line_words.sort(key=lambda w: w['x0'])
-                    row_text = " ".join([w['text'] for w in line_words])
-                    if sum(c.isdigit() for c in row_text) < 3: continue
-                    symbol, price, market_cap = "", "", ""
-                    for w in line_words:
-                        x0 = w['x0']
-                        x1 = w['x1']
-                        text = w['text']
-                        if x0 < 80 and re.match(r'^[A-Z0-9]+$', text): symbol = text
-                        elif 155 <= x0 < 240 and x1 > 190:
-                            matches = re.findall(r'[\d,]+\.\d{2}', text)
-                            price = matches[-1] if matches else (re.findall(r'[\d,]+(?:\.\d+)?', text)[-1] if re.findall(r'[\d,]+(?:\.\d+)?', text) else price)
-                        elif 505 < x0 < 565: market_cap = text
-                    if symbol and (price or market_cap):
-                        all_data.append({"Symbol": symbol, "Price": price, "Market Cap (M)": market_cap})
+                for table in (page.extract_tables() or []):
+                    all_data.extend(_rows_from_pdf_table(table))
+            if all_data:
+                return pd.DataFrame(all_data)
+
+            # --- Strategy 2: text parsing for 'print to PDF' exports ---
+            for page in pdf.pages:
+                text = page.extract_text() or ""
+                all_data.extend(_rows_from_text_lines(text.split("\n")))
     except Exception as e:
         st.error(f"Error reading PDF: {e}")
         return None
     return pd.DataFrame(all_data)
 
 def extract_from_html(file_content):
+    """Extract Symbol/Price/Market Cap rows from an uploaded HTML snapshot.
+
+    Uses the exact same header-driven, data-order-aware parser as the live
+    PSX fetch (``parse_psx_table``) when the uploaded file is a saved copy of
+    a ``table.tbl`` PSX page. Falls back to generic table detection for any
+    other HTML snapshot shape.
+    """
     try:
+        soup = BeautifulSoup(file_content, "html.parser")
+        table = soup.find("table", {"class": "tbl"})
+        if table and table.find("thead") and table.find("tbody"):
+            df = parse_psx_table(table)
+            if not df.empty:
+                return df
+
+        # Fallback: generic table detection for non-PSX-shaped HTML.
         dfs = pd.read_html(io.BytesIO(file_content))
-        if not dfs: return None
+        if not dfs:
+            return None
         best_df, best_score, keywords = None, -1, ['market cap', 'capitalization', 'price', 'symbol']
         for df in dfs:
             score = sum(2 for k in keywords if k in " ".join([str(c).lower() for c in df.columns]))
-            if score > best_score: best_score, best_df = score, df
+            if score > best_score:
+                best_score, best_df = score, df
         if best_df is not None:
             if isinstance(best_df.columns, pd.MultiIndex):
                 best_df.columns = ['_'.join(col).strip() for col in best_df.columns.values]
@@ -151,52 +295,11 @@ def fetch_live_psx_data():
                 st.error("Could not locate the data table on the page.")
                 return None
 
-            # --- Locate columns by header name (robust to layout changes) ---
-            # The PSX KMI-30 table headers are, in order:
-            #   SYMBOL, NAME, LDCP, CURRENT, CHANGE, CHANGE (%),
-            #   IDX WTG (%), IDX POINT, VOLUME, FREEFLOAT (M), MARKET CAP (M)
-            header_names = [
-                th.get_text(strip=True).lower()
-                for th in table.find("thead").find_all("th")
-            ]
-
-            def _find_col(*keywords, default=None):
-                """Return the index of the first header containing any keyword."""
-                for i, name in enumerate(header_names):
-                    if any(k in name for k in keywords):
-                        return i
-                return default
-
-            # "current" is the live price; fall back to LDCP, then fixed position.
-            sym_idx = _find_col("symbol", default=0)
-            price_idx = _find_col("current", "price", default=None)
-            if price_idx is None:
-                price_idx = _find_col("ldcp", default=3)
-            cap_idx = _find_col("market cap", default=10)
-
-            def _cell_value(cell):
-                """Prefer the machine-readable data-order attribute, else text."""
-                if cell is None:
-                    return ""
-                return (cell.get("data-order") or cell.get_text(strip=True) or "").strip()
-
-            rows = table.find("tbody").find_all("tr")
-            data = []
-            for row in rows:
-                cols = row.find_all("td")
-                if len(cols) <= max(sym_idx, price_idx, cap_idx):
-                    continue
-                symbol = _cell_value(cols[sym_idx])
-                price = _cell_value(cols[price_idx])
-                m_cap = _cell_value(cols[cap_idx])
-                if not symbol:
-                    continue
-                data.append({"Symbol": symbol, "Price": price, "Market Cap (M)": m_cap})
-
-            if not data:
+            df = parse_psx_table(table)
+            if df.empty:
                 st.error("The PSX data table was found but contained no rows.")
                 return None
-            return pd.DataFrame(data)
+            return df
         except (urllib.error.URLError, urllib.error.HTTPError, ConnectionResetError) as e:
             st.error(f"Attempt {attempt} of 5 failed: {e}")
             if attempt < 5:
@@ -231,8 +334,30 @@ def main():
         uploaded_file = st.file_uploader("Upload KMI-30 Snapshot", type=['pdf', 'html', 'htm'])
         if uploaded_file:
             file_bytes = uploaded_file.read()
+            # Dispatch on the file extension: the browser-reported MIME type is
+            # unreliable (often empty or octet-stream) and would send a PDF into
+            # the HTML parser.
+            is_pdf = uploaded_file.name.lower().endswith(".pdf")
             with st.spinner("Extracting from file..."):
-                df = extract_from_pdf(file_bytes) if uploaded_file.type == "application/pdf" else extract_from_html(file_bytes)
+                df = extract_from_pdf(file_bytes) if is_pdf else extract_from_html(file_bytes)
+
+            if df is None or df.empty:
+                st.error(
+                    f"Could not extract any rows from **{uploaded_file.name}**. "
+                    "The file was read, but no PSX data table was recognised inside it."
+                )
+                with st.expander("Debug: what the parser saw"):
+                    st.write(f"File type detected: {'PDF' if is_pdf else 'HTML'}")
+                    st.write(f"Size: {len(file_bytes):,} bytes")
+                    if is_pdf:
+                        try:
+                            with pdfplumber.open(io.BytesIO(file_bytes)) as _pdf:
+                                st.write(f"Pages: {len(_pdf.pages)}")
+                                st.text((_pdf.pages[0].extract_text() or "")[:1500])
+                        except Exception as _e:
+                            st.write(f"Could not read PDF: {_e}")
+                    else:
+                        st.text(file_bytes[:1500].decode("utf-8", errors="ignore"))
     else:
         if st.button("Fetch Latest Data from PSX Portal"):
             with st.spinner("Scraping live data from PSX..."):
