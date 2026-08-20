@@ -151,27 +151,34 @@ def fetch_live_psx_data():
                 st.error("Could not locate the data table on the page.")
                 return None
 
-            # Parse headers to locate column indices
-            header_row = table.find("thead").find_all("th")
-            header_names = [h.text.strip().lower() for h in header_row]
-            try:
-                sym_idx = header_names.index("symbol")
-                price_idx = next(
-                    i for i, name in enumerate(header_names) if "current" in name or "price" in name
-                )
-                cap_idx = -1
+            # --- Locate columns by header name (robust to layout changes) ---
+            # The PSX KMI-30 table headers are, in order:
+            #   SYMBOL, NAME, LDCP, CURRENT, CHANGE, CHANGE (%),
+            #   IDX WTG (%), IDX POINT, VOLUME, FREEFLOAT (M), MARKET CAP (M)
+            header_names = [
+                th.get_text(strip=True).lower()
+                for th in table.find("thead").find_all("th")
+            ]
+
+            def _find_col(*keywords, default=None):
+                """Return the index of the first header containing any keyword."""
                 for i, name in enumerate(header_names):
-                    if "market cap" in name or ("cap (" in name and i > 5):
-                        cap_idx = i
-                if cap_idx == -1:
-                    cap_idx = (
-                        header_names.index("market cap (m)")
-                        if "market cap (m)" in header_names
-                        else -1
-                    )
-            except Exception:
-                # Fallback positions (the PSX layout may change)
-                sym_idx, price_idx, cap_idx = 0, 3, 10
+                    if any(k in name for k in keywords):
+                        return i
+                return default
+
+            # "current" is the live price; fall back to LDCP, then fixed position.
+            sym_idx = _find_col("symbol", default=0)
+            price_idx = _find_col("current", "price", default=None)
+            if price_idx is None:
+                price_idx = _find_col("ldcp", default=3)
+            cap_idx = _find_col("market cap", default=10)
+
+            def _cell_value(cell):
+                """Prefer the machine-readable data-order attribute, else text."""
+                if cell is None:
+                    return ""
+                return (cell.get("data-order") or cell.get_text(strip=True) or "").strip()
 
             rows = table.find("tbody").find_all("tr")
             data = []
@@ -179,10 +186,16 @@ def fetch_live_psx_data():
                 cols = row.find_all("td")
                 if len(cols) <= max(sym_idx, price_idx, cap_idx):
                     continue
-                symbol = cols[sym_idx].text.strip()
-                price = cols[price_idx].get("data-order") or cols[price_idx].text.strip()
-                m_cap = cols[cap_idx].get("data-order") or cols[cap_idx].text.strip()
+                symbol = _cell_value(cols[sym_idx])
+                price = _cell_value(cols[price_idx])
+                m_cap = _cell_value(cols[cap_idx])
+                if not symbol:
+                    continue
                 data.append({"Symbol": symbol, "Price": price, "Market Cap (M)": m_cap})
+
+            if not data:
+                st.error("The PSX data table was found but contained no rows.")
+                return None
             return pd.DataFrame(data)
         except (urllib.error.URLError, urllib.error.HTTPError, ConnectionResetError) as e:
             st.error(f"Attempt {attempt} of 5 failed: {e}")
